@@ -1,0 +1,3 @@
+# No external dependencies required - uses Python stdlib urllib
+# Optional: install requests for better streaming support
+requests>=2.25.0
