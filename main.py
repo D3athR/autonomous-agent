@@ -22,7 +22,7 @@ if sys.platform == "win32":
 
 from config import Config
 from llm_client import create_clients
-from worker import WorkerAgent
+from workers import LLMWorker, CLIWorker, APIWorker, PythonWorker
 from critic import CriticAgent
 from supervisor import Supervisor, Milestone, MilestoneResult
 
@@ -186,6 +186,8 @@ def main():
     parser.add_argument("--no-checkpoint", action="store_true", help="Disable checkpoint")
     parser.add_argument("--dag", action="store_true", help="Use DAG parallel execution")
     parser.add_argument("--parallel", type=int, default=3, help="Max parallel milestones (DAG only)")
+    parser.add_argument("--supervise", type=str, default=None,
+                        help="Supervise an external agent. Format: cli:COMMAND, api:URL, or py:MODULE.FN")
     args = parser.parse_args()
 
     cfg = Config.from_env()
@@ -195,16 +197,22 @@ def main():
 
     cfg.max_parallel_milestones = args.parallel
 
-    # Factory functions for tiered models
-    def worker_factory(use_powerful: bool = False):
-        tier_client, _ = create_clients(cfg, use_powerful=use_powerful)
-        return WorkerAgent(tier_client)
+    # ── Setup Worker (supervised agent) ──
+    if args.supervise:
+        worker = _create_supervised_worker(args.supervise, cfg)
+        worker_factory = None
+        print(f"Supervising external agent: {type(worker).__name__}")
+    else:
+        worker = None
+        def worker_factory(use_powerful: bool = False):
+            tier_client, _ = create_clients(cfg, use_powerful=use_powerful)
+            return LLMWorker(tier_client)
 
     def critic_factory(use_powerful: bool = False):
         _, tier_client = create_clients(cfg, use_powerful=use_powerful)
         return CriticAgent(tier_client)
 
-    supervisor = Supervisor(cfg, worker_factory, critic_factory)
+    supervisor = Supervisor(cfg, worker=worker, critic_factory=critic_factory, worker_factory=worker_factory)
     supervisor.on_event(console_callback)
 
     if args.task:
@@ -233,6 +241,34 @@ def main():
 
     if elapsed > 60:
         print(f"\n  Total runtime: {elapsed / 60:.1f} minutes")
+
+
+def _create_supervised_worker(spec: str, cfg: Config):
+    """Parse --supervise argument and create the appropriate worker.
+
+    Formats:
+      cli:python my_agent.py --task "{task}"
+      api:http://localhost:8000/execute
+      py:mymodule.my_function
+    """
+    if spec.startswith("cli:"):
+        cmd = spec[4:]
+        return CLIWorker(command_template=cmd)
+
+    elif spec.startswith("api:"):
+        url = spec[4:]
+        return APIWorker(endpoint=url)
+
+    elif spec.startswith("py:"):
+        import importlib
+        fn_path = spec[3:]
+        module_name, fn_name = fn_path.rsplit(".", 1)
+        mod = importlib.import_module(module_name)
+        fn = getattr(mod, fn_name)
+        return PythonWorker(fn=fn)
+
+    else:
+        raise ValueError(f"Unknown supervise format: {spec}. Use cli:..., api:..., or py:...")
 
 
 if __name__ == "__main__":

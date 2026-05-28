@@ -92,14 +92,17 @@ class RunState:
 # ── Supervisor ──
 
 class Supervisor:
-    def __init__(self, cfg: Config, worker_factory: Callable = None, critic_factory: Callable = None):
+    def __init__(self, cfg: Config, worker: "BaseWorker" = None, critic_factory: Callable = None,
+                 worker_factory: Callable = None):
         """
         Args:
             cfg: Configuration
-            worker_factory: fn(use_powerful: bool) -> WorkerAgent
+            worker: A BaseWorker instance (supervise any agent)
             critic_factory: fn(use_powerful: bool) -> CriticAgent
+            worker_factory: (deprecated) fn(use_powerful: bool) -> Worker — use `worker` instead
         """
         self.cfg = cfg
+        self._worker = worker
         self._worker_factory = worker_factory
         self._critic_factory = critic_factory
         self.guard = Guard(cfg)
@@ -199,7 +202,7 @@ class Supervisor:
                     self._notify("error", {"message": str(e)})
 
     def _process_one(self, idx: int, ms: Milestone) -> tuple[int, MilestoneResult]:
-        """Process a single milestone (called in thread for DAG mode)"""
+        """Process a single milestone — supervises the configured Worker."""
         t0 = time.time()
         output = ""
         revision = ""
@@ -207,37 +210,38 @@ class Supervisor:
         passed = False
         issues = []
         retries = 0
-        total_input_tok = 0
-        total_output_tok = 0
         total_cost = 0.0
 
-        # Get tiered clients
-        worker = self._worker_factory(ms.use_powerful_model) if self._worker_factory else None
-        critic = self._critic_factory(ms.use_powerful_model) if self._critic_factory else None
+        # Get worker: use direct worker or factory
+        worker = self._worker
+        if worker is None and self._worker_factory:
+            worker = self._worker_factory(ms.use_powerful_model)
+
+        # Get critic (still LLM-based for quality evaluation)
+        critic = self._critic_factory(False) if self._critic_factory else None
 
         for attempt in range(self.cfg.max_retries_per_milestone + 1):
             retries = attempt
 
-            self._notify("worker_start", {"milestone": ms.name, "attempt": attempt + 1, "tier": "powerful" if ms.use_powerful_model else "cheap"})
-            resp = worker.execute(ms.description, revision)
-            output = resp.text
-            total_input_tok += resp.input_tokens
-            total_output_tok += resp.output_tokens
-            total_cost += resp.cost
+            self._notify("worker_start", {
+                "milestone": ms.name,
+                "attempt": attempt + 1,
+                "worker_type": type(worker).__name__,
+            })
+            output = worker.execute(ms.description, revision)
             self._notify("worker_done", {
                 "milestone": ms.name,
-                "tokens": resp.input_tokens + resp.output_tokens,
-                "cost": resp.cost,
+                "output_len": len(output),
             })
 
-            # Guard
+            # Guard — zero-cost hard checks
             guard_result = self.guard.check(output)
             if not guard_result.passed:
                 revision = f"[Guard check failed] {guard_result.reason}. Fix and re-output."
                 self._notify("guard_failed", {"milestone": ms.name, "reason": guard_result.reason})
                 continue
 
-            # Critic with rule injection
+            # Critic — LLM quality evaluation
             if ms.rules:
                 critic.set_rules(ms.rules)
 
@@ -248,9 +252,6 @@ class Supervisor:
             passed = critic_output.get("passed", False)
             issues = critic_output.get("issues", [])
             revision = critic_output.get("revision_instruction", "")
-            # Critic cost (estimate: same as worker output tokens)
-            total_cost += resp.cost * 0.5  # Critic responses are shorter
-            total_output_tok += resp.output_tokens // 2
 
             self._notify("critic_done", {
                 "milestone": ms.name,
@@ -267,8 +268,6 @@ class Supervisor:
             milestone=ms, output=output, score=score,
             passed=passed, issues=issues, retries=retries,
             duration_seconds=duration,
-            input_tokens=total_input_tok,
-            output_tokens=total_output_tok,
             cost=total_cost,
         )
 
