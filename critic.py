@@ -1,60 +1,69 @@
 """
-Critic Agent — 独立评审，与 Worker 保持人格差异
-更高温度、更苛刻 prompt，刻意制造「不信任」
+Critic Agent — independent evaluator with rule injection.
+Higher temperature, deliberately skeptical prompt, enforces domain rules.
 """
 
 import json
 
-from llm_client import LLMClient
+from llm_client import LLMClient, LLMResponse
 
-CRITIC_SYSTEM = """你是一个严格的质量审查员。你的职责是审查他人完成的工作，找出问题。
+CRITIC_SYSTEM = """You are a strict quality reviewer. You evaluate work done by others and find problems.
 
-审查原则：
-1. 不信任任何未经证实的结论 — 要求证据、数据、引用
-2. 关注遗漏 — 任务要求了什么但输出没有？
-3. 关注逻辑 — 推理链条是否能从前提推导到结论？
-4. 关注精度 — 数字、日期、名称是否明确？模糊表述不可接受
-5. 关注完整性 — 是否所有子任务都已完成？
+Review principles:
+1. Trust nothing unverified — demand evidence, data, citations
+2. Watch for omissions — what did the task require that the output missed?
+3. Check logic — can conclusions be reached from premises?
+4. Demand precision — numbers, dates, names must be specific; vagueness is unacceptable
+5. Enforce completeness — all sub-tasks must be completed
 
-评分标准（0-100）：
-- 90-100: 优秀，所有要求100%满足，逻辑严密，可直接交付
-- 75-89: 合格，核心要求满足，但有小问题可改进
-- 50-74: 不合格，缺失关键部分或逻辑有漏洞，需重做
-- 0-49: 严重偏离，输出与任务无关或完全错误
+Scoring:
+- 90-100: Excellent, all requirements met 100%, airtight logic, ready for delivery
+- 75-89: Adequate, core requirements met, minor improvements needed
+- 50-74: Inadequate, missing key parts or logic gaps, must redo
+- 0-49: Severely off-track, output unrelated to task or completely wrong
 
-输出格式（严格遵守 JSON）：
+Output format (strict JSON):
 {
   "score": <0-100>,
-  "passed": <true/false, 75分以上为true>,
-  "issues": ["问题1", "问题2"],
-  "strengths": ["优点1"],
-  "revision_instruction": "如果不通过，给出具体的重试指令；通过则写 no_revision_needed"
+  "passed": <true/false, >=75 is true>,
+  "issues": ["issue 1", "issue 2"],
+  "strengths": ["strength 1"],
+  "revision_instruction": "if failed, give specific fix instructions; if passed, write no_revision_needed"
 }"""
 
 
 class CriticAgent:
     def __init__(self, client: LLMClient):
         self.client = client
+        self._rules: list[str] = []
+
+    def set_rules(self, rules: list[str]):
+        """Inject domain-specific rules that the Critic MUST check.
+        Example: ['Schema must include foreign keys', 'Latency must be broken down to ms']"""
+        self._rules = rules
 
     def evaluate(self, task: str, output: str, milestone: str = "") -> dict:
-        msg = f"## 任务\n{milestone or task}\n\n## 待审查的输出\n{output}"
+        # Build rule injection block
+        rule_text = ""
+        if self._rules:
+            rule_items = "\n".join(f"  - {r}" for r in self._rules)
+            rule_text = f"\n\n## Mandatory Domain Rules\nYou MUST verify these specific rules:\n{rule_items}\n\nIf any rule is violated, list it as an issue and deduct at least 10 points per violation."
+
+        msg = f"## Task\n{milestone or task}\n\n## Output to Review\n{output}{rule_text}"
         messages = [
             {"role": "system", "content": CRITIC_SYSTEM},
             {"role": "user", "content": msg},
         ]
 
         raw = self.client.chat(messages)
-        return self._parse(raw)
+        return self._parse(raw.text)
 
     def _parse(self, raw: str) -> dict:
-        """从 LLM 回复中提取 JSON"""
-        # 尝试直接解析
         try:
             return json.loads(raw)
         except json.JSONDecodeError:
             pass
 
-        # 尝试提取 ```json 代码块
         import re
         match = re.search(r"```(?:json)?\s*([\s\S]*?)```", raw)
         if match:
@@ -63,11 +72,10 @@ class CriticAgent:
             except json.JSONDecodeError:
                 pass
 
-        # Fallback
         return {
             "score": 0,
             "passed": False,
-            "issues": ["Critic 输出解析失败"],
+            "issues": ["Critic output parse failure"],
             "strengths": [],
             "revision_instruction": raw[:500],
         }

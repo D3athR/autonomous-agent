@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
 """
-自主 Agent 系统 — 双监督 + 检查点 + 熔断
-Worker -> Guard -> Critic 流水线，可连续运行整晚
+Autonomous Agent System — Worker → Guard → Critic pipeline
+Supports DAG parallel execution, tiered models, rule injection.
 
-用法:
-    python main.py                    # 运行内置示例任务
-    python main.py --task "写一篇..."  # 自定义任务
-    python main.py --resume           # 恢复上次检查点
+Usage:
+    python main.py              # Demo task (sequential)
+    python main.py --dag        # Demo task with DAG parallelism
+    python main.py --task "..." # Custom task
+    python main.py --resume     # Resume from checkpoint
 """
 
 import argparse
 import sys
 import time
 from datetime import datetime
+from typing import Optional
 
-# Windows UTF-8 编码修复
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
@@ -23,38 +24,75 @@ from config import Config
 from llm_client import create_clients
 from worker import WorkerAgent
 from critic import CriticAgent
-from supervisor import Supervisor, Milestone
+from supervisor import Supervisor, Milestone, MilestoneResult
 
 
 def build_demo_task():
-    """内置示例：写一篇技术方案"""
-    task = "为一家电池制造工厂设计一套 AI 视觉检测系统的技术方案"
+    """Built-in demo with DAG dependencies and rules"""
+    task = "Design an AI visual inspection system for a coin cell battery factory"
 
     milestones = [
+        # M0: Requirement analysis (no dependencies)
         Milestone(
-            name="需求分析",
-            description="分析扣式电池产线的视觉检测需求：列出所有需要检测的工序（至少5个），每个工序的缺陷类型、检测精度要求、节拍要求。用表格呈现。",
-            validation_hint="表格是否包含了所有工序？精度和节拍数据是否具体？",
+            name="Requirements",
+            description="Analyze visual inspection needs for coin cell battery production. List ALL inspection stations (5+), defect types per station, precision requirements, and takt time. Use a table.",
+            validation_hint="Are ALL stations listed? Are precision and takt time specific numbers? Are units consistent?",
+            rules=[
+                "Table must contain at least 5 inspection stations with specific names",
+                "Precision must be specified in mm or μm, not vague terms like 'high'",
+                "Takt time must be in seconds or pcs/min with specific numbers",
+            ]
         ),
+        # M1: Hardware selection (depends on M0)
         Milestone(
-            name="硬件选型",
-            description="基于上一阶段的需求，推荐相机、镜头、光源的具体型号和参数。说明每个工位为什么选这个配置。",
-            validation_hint="硬件型号是否具体？参数是否匹配需求？是否有成本考量？",
+            name="Hardware",
+            description="Based on the Requirements output, recommend specific camera models, lenses, and light sources for each station. Include: model numbers, key parameters, selection rationale, per-station cost estimate.",
+            validation_hint="Are camera models real (not made up)? Do parameters match Requirements? Is there cost analysis?",
+            depends_on=[0],
+            use_powerful_model=True,
+            rules=[
+                "Camera model numbers must be verifiable real products",
+                "Sensor resolution must match the precision requirements from M0",
+                "Per-station cost must be an estimated RMB range",
+            ]
         ),
+        # M2: Software architecture (depends on M0)
         Milestone(
-            name="软件架构",
-            description="设计检测软件的整体架构：包括图像采集模块、算法模块、结果判定模块、数据管理模块。画出模块间数据流。",
-            validation_hint="架构是否完整？数据流是否清晰？是否考虑了可扩展性？",
+            name="Architecture",
+            description="Design the inspection software architecture. Include: image acquisition, algorithm pipeline, result judgment, data management. Describe module interfaces and data flow. Use ASCII art for the architecture diagram.",
+            validation_hint="Is the architecture complete? Clear data flow? Extensibility considered?",
+            depends_on=[0],
+            rules=[
+                "Each module must have defined input/output interfaces",
+                "Data flow must show how images travel from camera to storage",
+                "Must mention how new inspection algorithms can be added",
+            ]
         ),
+        # M3: Algorithm design (depends on M0)
         Milestone(
-            name="算法设计",
-            description="针对第1阶段列出的每种缺陷类型，匹配具体的检测算法（传统CV/深度学习），说明选择理由和预期准确率。",
-            validation_hint="每种缺陷是否都有对应算法？选择理由是否充分？准确率预期是否合理？",
+            name="Algorithms",
+            description="For each defect type from Requirements, propose a specific algorithm (traditional CV or deep learning). Include: algorithm name, why this choice, expected accuracy (%), inference time (ms), training data requirements.",
+            validation_hint="Is every defect covered? Are algorithm choices justified? Are accuracy and latency numbers reasonable?",
+            depends_on=[0],
+            rules=[
+                "Each defect type must have at least one algorithm assigned",
+                "Deep learning choices must specify model architecture (e.g. ResNet-50, YOLOv8-nano)",
+                "Expected accuracy must be a numeric percentage, not 'high' or 'good'",
+                "Inference time must be in ms, consistent with takt time from M0",
+            ]
         ),
+        # M4: Implementation plan (depends on M1, M2, M3)
         Milestone(
-            name="实施计划与风险",
-            description="制定分3期的实施计划，每期包含时间节点、交付物、验收标准。列出至少5个潜在风险及应对措施。",
-            validation_hint="时间节点是否合理？风险是否全面？应对措施是否具体？",
+            name="Implementation",
+            description="Create a 3-phase implementation plan integrating Hardware, Architecture, and Algorithm outputs. Each phase: timeline (weeks), deliverables, acceptance criteria. List 5+ risks with mitigation strategies.",
+            validation_hint="Are timelines realistic? Do they account for hardware procurement? Are risks specific and mitigations actionable?",
+            depends_on=[1, 2, 3],
+            use_powerful_model=True,
+            rules=[
+                "Phase timeline must account for hardware procurement lead time",
+                "Each phase needs concrete deliverables, not abstract goals",
+                "Risks must include technical, schedule, and supply-chain categories",
+            ]
         ),
     ]
 
@@ -64,13 +102,13 @@ def build_demo_task():
 TAGS = {
     "worker_start": "[WORKER]",
     "worker_done": "  [OK]",
-    "guard_failed": "  [GUARD FAIL]",
-    "critic_start": "  [CRITIC]",
-    "critic_done": "  [SCORE]",
+    "guard_failed": "  [GUARD]",
+    "critic_done": "  [CRITIC]",
     "milestone_passed": "[PASS]",
     "milestone_failed": "[FAIL]",
     "abort": "[ABORT]",
     "checkpoint_restored": "[RESUME]",
+    "task_queued": "[QUEUE]",
 }
 
 
@@ -79,31 +117,35 @@ def console_callback(event: str, data: dict):
     ts = datetime.now().strftime("%H:%M:%S")
 
     if event == "worker_start":
-        print(f"\n{tag} [{ts}] {data['milestone']} -- attempt {data['attempt']}")
+        tier = data.get("tier", "")
+        print(f"\n{tag} [{ts}] {data['milestone']} (attempt {data['attempt']}, {tier})")
     elif event == "worker_done":
-        pass
+        cost = data.get("cost", 0)
+        tokens = data.get("tokens", 0)
+        print(f"  [OK] [{ts}] {data['milestone']} — {tokens} tok, ${cost:.4f}")
     elif event == "guard_failed":
-        print(f"{tag} [{ts}] Guard: {data['reason']}")
+        print(f"  [GUARD] {data['reason']}")
     elif event == "critic_done":
-        status = "PASS" if data["passed"] else f"FAIL ({data['score']}/100)"
-        print(f"{tag} [{ts}] Critic: {status}")
-        if data["issues"]:
-            for issue in data["issues"][:3]:
-                print(f"      ! {issue}")
+        status = "PASS" if data["passed"] else f"FAIL({data['score']}/100)"
+        print(f"  [CRITIC] {status}")
+        for i in data.get("issues", [])[:3]:
+            print(f"      ! {i}")
     elif event == "milestone_passed":
-        print(f"{tag} [{ts}] {data['name']} done | score={data['score']} retries={data['retries']}")
+        cost = data.get("cost", 0)
+        print(f"{tag} [{ts}] {data['name']} | score={data['score']} retries={data['retries']} | ${cost:.4f}")
     elif event == "milestone_failed":
         print(f"{tag} [{ts}] {data['name']} FAILED | best={data['score']}")
-        print(f"      issues: {data['issues']}")
     elif event == "abort":
         print(f"{tag} [{ts}] Abort: {data['reason']}")
+    elif event == "task_queued":
+        print(f"{tag} [{ts}] {data['milestone']} queued (parallel: {data.get('parallel', 0)})")
     elif event == "checkpoint_restored":
-        print(f"{tag} [{ts}] Resumed: {data['completed']} milestones done, starting at #{data['milestone']}")
+        print(f"{tag} [{ts}] Resumed: {data['completed']}/{data['total']} done")
 
 
-def print_summary(results, started_at: str):
+def print_summary(results: list[MilestoneResult], state, started_at: str, is_dag: bool):
     print("\n" + "=" * 60)
-    print("  任务报告")
+    print("  Task Report")
     print("=" * 60)
 
     passed = [r for r in results if r.passed]
@@ -111,73 +153,83 @@ def print_summary(results, started_at: str):
 
     for r in results:
         icon = "+" if r.passed else "x"
-        print(f"\n  [{icon}] {r.milestone.name}")
+        tier_tag = "[POWERFUL]" if r.milestone.use_powerful_model else "[cheap]"
+        print(f"\n  [{icon}] {r.milestone.name} {tier_tag}")
         print(f"    score: {r.score}/100 | retries: {r.retries} | duration: {r.duration_seconds:.0f}s")
-        if r.issues:
-            for issue in r.issues[:3]:
-                print(f"    · {issue}")
+        print(f"    tokens: {r.input_tokens + r.output_tokens} | cost: ${r.cost:.4f}")
+        for issue in r.issues[:3]:
+            print(f"    · {issue}")
 
     print(f"\n  Total: {len(results)} milestones, {len(passed)} passed, {len(failed)} failed")
+    print(f"  Mode: {'DAG parallel' if is_dag else 'sequential'}")
+    if state:
+        print(f"  Total tokens: {state.total_tokens} | Total cost: ${state.total_cost:.4f}")
     total_duration = sum(r.duration_seconds for r in results)
-    print(f"  Duration: {total_duration:.0f}s | Started: {started_at}")
+    print(f"  Total duration: {total_duration:.0f}s")
 
-    # 输出最终结果到文件
     out_path = f"agent_output_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md"
     with open(out_path, "w", encoding="utf-8") as f:
-        f.write(f"# 自主 Agent 任务报告\n\n")
-        f.write(f"**任务**: {results[0].milestone.description[:100] if results else 'N/A'}...\n\n")
-        f.write(f"**时间**: {started_at}\n\n")
-        f.write(f"**通过**: {len(passed)}/{len(results)}\n\n")
-        f.write("---\n\n")
+        f.write(f"# Agent Task Report\n\n**Task**: {results[0].milestone.description[:100] if results else 'N/A'}...\n\n")
+        f.write(f"**Mode**: {'DAG' if is_dag else 'sequential'}\n\n")
+        if state:
+            f.write(f"**Tokens**: {state.total_tokens} | **Cost**: ${state.total_cost:.4f}\n\n")
+        f.write(f"**Passed**: {len(passed)}/{len(results)}\n\n---\n\n")
         for r in results:
-            f.write(f"## {r.milestone.name} (评分: {r.score}/100)\n\n")
-            f.write(r.output)
-            f.write("\n\n---\n\n")
+            f.write(f"## {r.milestone.name} (score: {r.score}/100, retries: {r.retries}, ${r.cost:.4f})\n\n{r.output}\n\n---\n\n")
     print(f"\n  Full output saved to: {out_path}")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Autonomous Agent - Worker -> Guard -> Critic pipeline")
-    parser.add_argument("--task", type=str, help="自定义任务描述")
-    parser.add_argument("--resume", action="store_true", help="从检查点恢复")
-    parser.add_argument("--no-checkpoint", action="store_true", help="不使用检查点")
+    parser = argparse.ArgumentParser(description="Autonomous Agent — Worker → Guard → Critic pipeline")
+    parser.add_argument("--task", type=str, help="Custom task description")
+    parser.add_argument("--resume", action="store_true", help="Resume from checkpoint")
+    parser.add_argument("--no-checkpoint", action="store_true", help="Disable checkpoint")
+    parser.add_argument("--dag", action="store_true", help="Use DAG parallel execution")
+    parser.add_argument("--parallel", type=int, default=3, help="Max parallel milestones (DAG only)")
     args = parser.parse_args()
 
-    # 配置
     cfg = Config.from_env()
-    if not cfg.llm_api_key:
-        print("错误: 请设置 LLM_API_KEY 环境变量")
-        print("  set LLM_API_KEY=sk-xxx   (Windows cmd)")
-        print("  $env:LLM_API_KEY='sk-xxx' (PowerShell)")
+    if not cfg.cheap_model.api_key:
+        print("Error: Set LLM_API_KEY environment variable")
         sys.exit(1)
 
-    # 初始化
-    worker_client, critic_client = create_clients(cfg)
-    worker = WorkerAgent(worker_client)
-    critic = CriticAgent(critic_client)
-    supervisor = Supervisor(cfg, worker, critic)
+    cfg.max_parallel_milestones = args.parallel
+
+    # Factory functions for tiered models
+    def worker_factory(use_powerful: bool = False):
+        tier_client, _ = create_clients(cfg, use_powerful=use_powerful)
+        return WorkerAgent(tier_client)
+
+    def critic_factory(use_powerful: bool = False):
+        _, tier_client = create_clients(cfg, use_powerful=use_powerful)
+        return CriticAgent(tier_client)
+
+    supervisor = Supervisor(cfg, worker_factory, critic_factory)
     supervisor.on_event(console_callback)
 
     if args.task:
-        # 简化的单里程碑模式
         task = args.task
-        milestones = [
-            Milestone(name="任务执行", description=args.task,
-                      validation_hint="检查输出是否完整、准确、具体")
-        ]
+        milestones = [Milestone(name="Task", description=args.task, validation_hint="Check output is complete, accurate, and specific")]
     else:
         task, milestones = build_demo_task()
 
-    print(f"任务: {task}")
-    print(f"里程碑: {len(milestones)} 个")
-    print(f"Worker 温度: {cfg.worker_temperature} | Critic 温度: {cfg.critic_temperature}")
-    print(f"最大重试: {cfg.max_retries_per_milestone}次/里程碑 | 总迭代上限: {cfg.max_total_iterations}")
+    use_dag = args.dag and len(milestones) > 1
+    print(f"Task: {task}")
+    print(f"Milestones: {len(milestones)} | Mode: {'DAG (max {0} parallel)'.format(args.parallel) if use_dag else 'sequential'}")
+    print(f"Critic temp: {cfg.critic_temperature} | Max retries: {cfg.max_retries_per_milestone}")
+    if use_dag:
+        # Show DAG structure
+        for i, ms in enumerate(milestones):
+            deps = [milestones[d].name for d in ms.depends_on] if ms.depends_on else ["none"]
+            print(f"  [{i}] {ms.name} <- {', '.join(deps)}")
 
     t0 = time.time()
-    results = supervisor.run(task, milestones, resume_from_checkpoint=not args.no_checkpoint)
+    results = supervisor.run(task, milestones,
+                             resume_from_checkpoint=not args.no_checkpoint,
+                             use_dag=use_dag)
     elapsed = time.time() - t0
 
-    print_summary(results, datetime.now().isoformat())
+    print_summary(results, supervisor.state, datetime.now().isoformat(), use_dag)
 
     if elapsed > 60:
         print(f"\n  Total runtime: {elapsed / 60:.1f} minutes")
