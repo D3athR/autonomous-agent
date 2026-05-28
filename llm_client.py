@@ -20,13 +20,16 @@ class LLMResponse:
 
     @property
     def cost(self) -> float:
-        """Estimated cost in USD based on DeepSeek pricing"""
-        # Default: DeepSeek-V3 pricing per 1M tokens
-        input_price = 0.27
-        output_price = 1.10
-        if "r1" in self.model.lower() or "reasoner" in self.model.lower():
-            input_price = 0.55
-            output_price = 2.19
+        """Estimated cost in USD based on DeepSeek official pricing (May 2026)
+        Source: https://api-docs.deepseek.com/quick_start/pricing
+        """
+        # V4-Flash: $0.14/$0.28 per 1M I/O
+        input_price = 0.14
+        output_price = 0.28
+        # V4-Pro: $0.435/$0.87 per 1M I/O
+        if "pro" in self.model.lower():
+            input_price = 0.435
+            output_price = 0.87
         return (self.input_tokens * input_price + self.output_tokens * output_price) / 1_000_000
 
 
