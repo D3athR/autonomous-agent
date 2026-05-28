@@ -3,3 +3,4 @@ __pycache__/
 *.pyc
 .env
 agent_output_*.md
+db_design_output_*
